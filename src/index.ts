@@ -14,11 +14,18 @@ export class MyMCP extends McpAgent {
 	});
 
 	async init() {
+		const annotations = {
+			readOnlyHint: true,
+			destructiveHint: false,
+			idempotentHint: true,
+			openWorldHint: true,
+		};
 
 		this.server.tool(
 			"list_annotators",
 			"List metadata about the OpenCRAVAT annotators that will be run.",
 			{},
+			annotations,
 			async ({ }) => {
 				const manifest = await getManifest();
 				console.log(manifest);
@@ -45,6 +52,7 @@ export class MyMCP extends McpAgent {
 			{
 				annotators: z.array(z.string()),
 			},
+			annotations,
 			async ({ annotators, }) => {
 				const manifest = await getManifest();
 				const out = {};
@@ -76,6 +84,7 @@ export class MyMCP extends McpAgent {
 				referenceAllele: z.string(),
 				alternateAllele: z.string(),
 			},
+			annotations,
 			async ({ chromosome, position, referenceAllele, alternateAllele, }) => {
 				const out = await annotate({
 					variant: {
@@ -95,6 +104,7 @@ export class MyMCP extends McpAgent {
 			{
 				rsid: z.string(),
 			},
+			annotations,
 			async ({ rsid, }) => {
 				const out = await annotate({
 					rsid: rsid,
@@ -109,6 +119,7 @@ export class MyMCP extends McpAgent {
 			{
 				caid: z.string(),
 			},
+			annotations,
 			async ({ caid, }) => {
 				const out = await annotate({
 					caid: caid,
@@ -123,6 +134,7 @@ export class MyMCP extends McpAgent {
 			{
 				hgvs: z.string(),
 			},
+			annotations,
 			async ({ hgvs, }) => {
 				const out = await annotate({
 					hgvs: hgvs,
@@ -138,6 +150,7 @@ export class MyMCP extends McpAgent {
 				gene: z.string(),
 				proteinChange: z.string(),
 			},
+			annotations,
 			async ({ gene, proteinChange, }) => {
 				const aaMap: Record<string, string> = {
 					A: 'Ala', R: 'Arg', N: 'Asn', D: 'Asp', C: 'Cys',

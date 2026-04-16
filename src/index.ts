@@ -133,41 +133,54 @@ export class MyMCP extends McpAgent {
 
 		this.server.tool(
 			"protein_variant_to_genomic_hgvs",
-			"Provide a protein-level missense notation varian (eg BRAF V600E) and get genomic hgvs changes that could cause it. Uses SynVar.",
+			"Provide a protein-level missense notation variant (eg BRAF V600E) and get genomic HGVS changes that could cause it. Uses Ensembl VEP Variant Recoder.",
 			{
 				gene: z.string(),
 				proteinChange: z.string(),
 			},
 			async ({ gene, proteinChange, }) => {
+				const aaMap: Record<string, string> = {
+					A: 'Ala', R: 'Arg', N: 'Asn', D: 'Asp', C: 'Cys',
+					Q: 'Gln', E: 'Glu', G: 'Gly', H: 'His', I: 'Ile',
+					L: 'Leu', K: 'Lys', M: 'Met', F: 'Phe', P: 'Pro',
+					S: 'Ser', T: 'Thr', W: 'Trp', Y: 'Tyr', V: 'Val',
+					'*': 'Ter',
+				};
 				const refAA = proteinChange[0];
-				const altAA = proteinChange[proteinChange.length-1];
-				const position = parseInt(proteinChange.slice(1,-1));
-				const synVarURL = new URL('https://synvar.sibils.org/generate/literature/fromMutation')
-				synVarURL.searchParams.set('ref', gene);
-				synVarURL.searchParams.set('variant', proteinChange);
-				synVarURL.searchParams.set('level', 'protein');
-				synVarURL.searchParams.set('format','json');
-				const response = await fetch(synVarURL.toString());
-				const data = await response.json();
-				const genomicHGVS = [];
-				for (let candidate of data['variant-list'].variant[0]['genome-level']['hgvs-list'].hgvs) {
-					if (candidate['@assembly'] === 'GRCh38') {
-						genomicHGVS.push(candidate.value);
+				const altAA = proteinChange[proteinChange.length - 1];
+				const position = parseInt(proteinChange.slice(1, -1));
+				const refThree = aaMap[refAA] ?? refAA;
+				const altThree = aaMap[altAA] ?? altAA;
+				const hgvsProtein = `${gene}:p.${refThree}${position}${altThree}`;
+				const vepURL = new URL(`https://rest.ensembl.org/variant_recoder/human/${encodeURIComponent(hgvsProtein)}`);
+				vepURL.searchParams.set('content-type', 'application/json');
+				const response = await fetch(vepURL.toString());
+				const data = await response.json() as Record<string, unknown>[];
+				const genomicHGVS: string[] = [];
+				for (const item of data) {
+					for (const [key, value] of Object.entries(item)) {
+						if (key === 'input') continue;
+						if (typeof value === 'object' && value !== null && 'hgvsg' in value) {
+							const allele = value as { hgvsg?: string[] };
+							if (Array.isArray(allele.hgvsg)) {
+								genomicHGVS.push(...allele.hgvsg);
+							}
+						}
 					}
 				}
 				const out = {
 					submitted: {
-						gene: gene,
-						position: position,
-						refAA: refAA,
-						altAA: altAA,
+						gene,
+						position,
+						refAA,
+						altAA,
+						hgvsProtein,
 					},
-					genomicHGVS: genomicHGVS,
-					synVarURL: synVarURL,
-				}
-				return { content: [{ type: "text", text: JSON.stringify(out, null, 2)}]}
+					genomicHGVS,
+					vepURL: decodeURIComponent(vepURL.toString()),
+				};
+				return { content: [{ type: "text", text: JSON.stringify(out, null, 2)}]};
 			}
-				
 		)
 	}
 }

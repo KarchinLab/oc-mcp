@@ -20,7 +20,7 @@ It exposes MCP tools that let an MCP client:
 This MCP server is hosted remotely at 
 
 ```
-https://mcp.opencravat.org/sse
+https://mcp.opencravat.org/mcp
 ```
 
 It can also be run locally.
@@ -65,7 +65,7 @@ npm start
 By default, your MCP endpoint will be: 
 
 ```
-http://localhost:8787/sse
+http://localhost:8787/mcp
 ```
 
 ### Connect Claude Desktop
@@ -81,7 +81,7 @@ Update with this configuration:
       "command": "npx",
       "args": [
         "mcp-remote",
-        "http://localhost:8787/sse"
+        "http://localhost:8787/mcp"
       ]
     }
   }

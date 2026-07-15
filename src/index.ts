@@ -13,7 +13,7 @@ const ENSEMBL_REST = 'https://rest.ensembl.org';
  * so a single budget spends the time where it is needed instead of capping each call separately.
  * Kept under the 60s timeout that MCP clients typically use.
  */
-const ENSEMBL_BUDGET_MS = 45_000;
+const ENSEMBL_BUDGET_MS = 55_000;
 
 /** Ensembl results here are immutable, so cache them for the life of the isolate. */
 const geneProteinCache = new Map<string, { proteinId: string; transcriptId: string }>();
@@ -276,7 +276,7 @@ export class MyMCP extends McpAgent {
 								if (typeof value === 'object' && value !== null && 'hgvsg' in value) {
 									const allele = value as { hgvsg?: string[] };
 									if (Array.isArray(allele.hgvsg)) {
-										found.push(...allele.hgvsg);
+										found.push(...allele.hgvsg.filter(h => h.startsWith('NC')));
 									}
 								}
 							}

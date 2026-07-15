@@ -5,6 +5,113 @@ import { parse, stringify } from 'yaml'
 import { annotate, defaultAnnotators } from './annotate';
 import { getManifest, getModuleMetadata } from './metadata';
 
+const ENSEMBL_REST = 'https://rest.ensembl.org';
+
+/**
+ * Total wall-clock budget for all Ensembl calls in one tool invocation, shared across the gene
+ * lookup and the recoder call. Ensembl cold responses run 10-25s each and warm ones under a second,
+ * so a single budget spends the time where it is needed instead of capping each call separately.
+ * Kept under the 60s timeout that MCP clients typically use.
+ */
+const ENSEMBL_BUDGET_MS = 45_000;
+
+/** Ensembl results here are immutable, so cache them for the life of the isolate. */
+const geneProteinCache = new Map<string, { proteinId: string; transcriptId: string }>();
+const recoderCache = new Map<string, string[]>();
+
+const AA_ONE_TO_THREE: Record<string, string> = {
+	A: 'Ala', R: 'Arg', N: 'Asn', D: 'Asp', C: 'Cys',
+	Q: 'Gln', E: 'Glu', G: 'Gly', H: 'His', I: 'Ile',
+	L: 'Leu', K: 'Lys', M: 'Met', F: 'Phe', P: 'Pro',
+	S: 'Ser', T: 'Thr', W: 'Trp', Y: 'Tyr', V: 'Val',
+	'*': 'Ter', X: 'Ter',
+};
+
+const AA_THREE = new Set(Object.values(AA_ONE_TO_THREE));
+
+/** Normalize a one- or three-letter amino acid code to Ensembl's three-letter form. */
+function toThreeLetter(aa: string): string {
+	if (aa.length === 1) {
+		const three = AA_ONE_TO_THREE[aa.toUpperCase()];
+		if (!three) throw new Error(`Unrecognized amino acid code "${aa}"`);
+		return three;
+	}
+	const three = aa[0].toUpperCase() + aa.slice(1).toLowerCase();
+	if (!AA_THREE.has(three)) throw new Error(`Unrecognized amino acid code "${aa}"`);
+	return three;
+}
+
+/** Parse a missense change such as "V600E", "p.V600E", or "Val600Glu". */
+function parseProteinChange(raw: string): { refThree: string; altThree: string; position: number } {
+	const cleaned = raw.trim().replace(/^p\./i, '');
+	const match = /^([A-Za-z]{1,3})(\d+)([A-Za-z*]{1,3})$/.exec(cleaned);
+	if (!match) {
+		throw new Error(
+			`Could not parse protein change "${raw}". Expected a missense notation such as "V600E" or "Val600Glu".`
+		);
+	}
+	return {
+		refThree: toThreeLetter(match[1]),
+		position: parseInt(match[2], 10),
+		altThree: toThreeLetter(match[3]),
+	};
+}
+
+async function ensemblFetch(path: string, params: Record<string, string>, deadline: number): Promise<unknown> {
+	const url = new URL(path, ENSEMBL_REST);
+	url.searchParams.set('content-type', 'application/json');
+	for (const [key, value] of Object.entries(params)) {
+		url.searchParams.set(key, value);
+	}
+	const remaining = deadline - Date.now();
+	if (remaining <= 0) {
+		throw new Error(`Ran out of time before calling Ensembl REST (${path}).`);
+	}
+	let response: Response;
+	try {
+		response = await fetch(url.toString(), { signal: AbortSignal.timeout(remaining) });
+	} catch (error) {
+		if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+			throw new Error(`Ensembl REST did not respond within ${Math.round(remaining / 1000)}s (${path}).`);
+		}
+		throw error;
+	}
+	if (!response.ok) {
+		const body = (await response.text()).slice(0, 200);
+		throw new Error(`Ensembl REST returned ${response.status} for ${path}: ${body}`);
+	}
+	return response.json();
+}
+
+/**
+ * Resolve a gene symbol to its canonical Ensembl protein accession.
+ *
+ * Variant Recoder accepts a gene symbol directly, but then expands the protein change across every
+ * transcript of the gene (35 for BRAF). That query takes so long that Ensembl itself returns a 504
+ * after ~300s, so a gene symbol can never resolve. Pinning to a single protein accession brings the
+ * recoder call down to 10-25s cold and under a second once Ensembl has it cached.
+ */
+async function canonicalProteinId(gene: string, deadline: number): Promise<{ proteinId: string; transcriptId: string }> {
+	const key = gene.toUpperCase();
+	const cached = geneProteinCache.get(key);
+	if (cached) return cached;
+
+	const data = (await ensemblFetch(
+		`/lookup/symbol/homo_sapiens/${encodeURIComponent(gene)}`,
+		{ expand: '1' },
+		deadline
+	)) as { Transcript?: { id: string; is_canonical?: number; Translation?: { id: string } }[] };
+	const transcripts = data.Transcript ?? [];
+	const coding = transcripts.filter(transcript => transcript.Translation);
+	const chosen = coding.find(transcript => transcript.is_canonical) ?? coding[0];
+	if (!chosen?.Translation) {
+		throw new Error(`No protein-coding transcript found for gene "${gene}".`);
+	}
+	const resolved = { proteinId: chosen.Translation.id, transcriptId: chosen.id };
+	geneProteinCache.set(key, resolved);
+	return resolved;
+}
+
 // Define our MCP agent with tools
 export class MyMCP extends McpAgent {
 	server = new McpServer({
@@ -145,54 +252,58 @@ export class MyMCP extends McpAgent {
 
 		this.server.tool(
 			"protein_variant_to_genomic_hgvs",
-			"Provide a protein-level missense notation variant (eg BRAF V600E) and get genomic HGVS changes that could cause it. Uses Ensembl VEP Variant Recoder.",
+			"Provide a protein-level missense notation variant (eg BRAF V600E) and get genomic HGVS changes that could cause it. Accepts one- or three-letter codes (V600E, Val600Glu). Resolves the change against the gene's canonical Ensembl transcript using the Ensembl Variant Recoder.",
 			{
 				gene: z.string(),
 				proteinChange: z.string(),
 			},
 			annotations,
 			async ({ gene, proteinChange, }) => {
-				const aaMap: Record<string, string> = {
-					A: 'Ala', R: 'Arg', N: 'Asn', D: 'Asp', C: 'Cys',
-					Q: 'Gln', E: 'Glu', G: 'Gly', H: 'His', I: 'Ile',
-					L: 'Leu', K: 'Lys', M: 'Met', F: 'Phe', P: 'Pro',
-					S: 'Ser', T: 'Thr', W: 'Trp', Y: 'Tyr', V: 'Val',
-					'*': 'Ter',
-				};
-				const refAA = proteinChange[0];
-				const altAA = proteinChange[proteinChange.length - 1];
-				const position = parseInt(proteinChange.slice(1, -1));
-				const refThree = aaMap[refAA] ?? refAA;
-				const altThree = aaMap[altAA] ?? altAA;
-				const hgvsProtein = `${gene}:p.${refThree}${position}${altThree}`;
-				const vepURL = new URL(`https://rest.ensembl.org/variant_recoder/human/${encodeURIComponent(hgvsProtein)}`);
-				vepURL.searchParams.set('content-type', 'application/json');
-				const response = await fetch(vepURL.toString());
-				const data = await response.json() as Record<string, unknown>[];
-				const genomicHGVS: string[] = [];
-				for (const item of data) {
-					for (const [key, value] of Object.entries(item)) {
-						if (key === 'input') continue;
-						if (typeof value === 'object' && value !== null && 'hgvsg' in value) {
-							const allele = value as { hgvsg?: string[] };
-							if (Array.isArray(allele.hgvsg)) {
-								genomicHGVS.push(...allele.hgvsg);
+				try {
+					const deadline = Date.now() + ENSEMBL_BUDGET_MS;
+					const { refThree, altThree, position } = parseProteinChange(proteinChange);
+					const { proteinId, transcriptId } = await canonicalProteinId(gene, deadline);
+					const hgvsProtein = `${proteinId}:p.${refThree}${position}${altThree}`;
+					const recoderPath = `/variant_recoder/human/${encodeURIComponent(hgvsProtein)}`;
+
+					let genomicHGVS = recoderCache.get(hgvsProtein);
+					if (!genomicHGVS) {
+						const data = (await ensemblFetch(recoderPath, { fields: 'hgvsg' }, deadline)) as Record<string, unknown>[];
+						const found: string[] = [];
+						for (const item of data) {
+							for (const [key, value] of Object.entries(item)) {
+								if (key === 'input' || key === 'warnings') continue;
+								if (typeof value === 'object' && value !== null && 'hgvsg' in value) {
+									const allele = value as { hgvsg?: string[] };
+									if (Array.isArray(allele.hgvsg)) {
+										found.push(...allele.hgvsg);
+									}
+								}
 							}
 						}
+						genomicHGVS = [...new Set(found)];
+						recoderCache.set(hgvsProtein, genomicHGVS);
 					}
+					const out = {
+						submitted: {
+							gene,
+							position,
+							refAA: refThree,
+							altAA: altThree,
+							hgvsProtein,
+						},
+						transcript: { ensemblTranscript: transcriptId, ensemblProtein: proteinId, canonical: true },
+						genomicHGVS,
+						vepURL: `${ENSEMBL_REST}${recoderPath}?content-type=application/json&fields=hgvsg`,
+					};
+					return { content: [{ type: "text", text: JSON.stringify(out, null, 2)}]};
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					return {
+						isError: true,
+						content: [{ type: "text", text: `protein_variant_to_genomic_hgvs failed for ${gene} ${proteinChange}: ${message}` }],
+					};
 				}
-				const out = {
-					submitted: {
-						gene,
-						position,
-						refAA,
-						altAA,
-						hgvsProtein,
-					},
-					genomicHGVS,
-					vepURL: decodeURIComponent(vepURL.toString()),
-				};
-				return { content: [{ type: "text", text: JSON.stringify(out, null, 2)}]};
 			}
 		)
 	}

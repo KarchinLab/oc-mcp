@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { McpAgent } from "agents/mcp";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { parse, stringify } from 'yaml'
 import { annotate, defaultAnnotators } from './annotate';
@@ -112,15 +113,16 @@ async function canonicalProteinId(gene: string, deadline: number): Promise<{ pro
 	return resolved;
 }
 
-// Define our MCP agent with tools
-export class MyMCP extends McpAgent {
-	server = new McpServer({
+// Build a fresh, fully-configured MCP server. The server holds no per-session state, so we can
+// create one per request and let it be garbage collected afterwards.
+function createServer(): McpServer {
+	const server = new McpServer({
 		name: "OpenCRAVAT",
 		version: "1.0.0",
 		description: "Access OpenCRAVAT for genomic variant annotation. Query clinical significance, population frequencies, functional predictions, and more from 100+ annotation sources. Supports variants by chromosome position, rsID, or ClinGen Allele ID.",
 	});
 
-	async init() {
+	{
 		const annotations = {
 			readOnlyHint: true,
 			destructiveHint: false,
@@ -128,7 +130,7 @@ export class MyMCP extends McpAgent {
 			openWorldHint: true,
 		};
 
-		this.server.tool(
+		server.tool(
 			"list_annotators",
 			"List metadata about the OpenCRAVAT annotators that will be run.",
 			{},
@@ -153,7 +155,7 @@ export class MyMCP extends McpAgent {
 			}
 		);
 
-		this.server.tool(
+		server.tool(
 			"get_fields",
 			"Get the fields returned for annotators including data type, name, human readable title, and description (if available)",
 			{
@@ -182,7 +184,7 @@ export class MyMCP extends McpAgent {
 			}
 		);
 
-		this.server.tool(
+		server.tool(
 			"annotate_variant",
 			"Annotate a genomic variant (chromosome, position, reference allele, alternate allele",
 			{
@@ -205,7 +207,7 @@ export class MyMCP extends McpAgent {
 			}
 		);
 
-		this.server.tool(
+		server.tool(
 			"annotate_rsid",
 			"Annotate a dbSNP rsID",
 			{
@@ -220,7 +222,7 @@ export class MyMCP extends McpAgent {
 			}
 		);
 
-		this.server.tool(
+		server.tool(
 			"annotate_caid",
 			"Annotate a ClinGen Allele Registry ID",
 			{
@@ -235,7 +237,7 @@ export class MyMCP extends McpAgent {
 			}
 		);
 
-		this.server.tool(
+		server.tool(
 			"annotate_hgvs",
 			"Annotate an hgvs identifier. Accepts genomic (g.), coding (c.), and protein (p.) level HGVS.",
 			{
@@ -250,7 +252,7 @@ export class MyMCP extends McpAgent {
 			}
 		);
 
-		this.server.tool(
+		server.tool(
 			"protein_variant_to_genomic_hgvs",
 			"Provide a protein-level missense notation variant (eg BRAF V600E) and get genomic HGVS changes that could cause it. Accepts one- or three-letter codes (V600E, Val600Glu). Resolves the change against the gene's canonical Ensembl transcript using the Ensembl Variant Recoder.",
 			{
@@ -307,18 +309,107 @@ export class MyMCP extends McpAgent {
 			}
 		)
 	}
+
+	return server;
+}
+
+/**
+ * Minimal server transport for a single stateless request/response exchange. Cloudflare Workers
+ * have no long-lived connection to attach a session to, so instead of the SDK's Node-based
+ * Streamable HTTP transport we feed each inbound JSON-RPC message straight to a freshly connected
+ * McpServer and collect whatever it sends back. One transport handles one HTTP request.
+ */
+class StatelessTransport implements Transport {
+	onclose?: () => void;
+	onerror?: (error: Error) => void;
+	onmessage?: (message: JSONRPCMessage) => void;
+
+	readonly responses: JSONRPCMessage[] = [];
+	private expected = 0;
+	private settle: () => void = () => {};
+	private readonly done = new Promise<void>((resolve) => {
+		this.settle = resolve;
+	});
+
+	async start(): Promise<void> {}
+
+	async send(message: JSONRPCMessage): Promise<void> {
+		this.responses.push(message);
+		if (this.responses.length >= this.expected) this.settle();
+	}
+
+	async close(): Promise<void> {
+		this.onclose?.();
+	}
+
+	/** Wait until the server has produced one response per inbound request. */
+	async collect(expected: number): Promise<JSONRPCMessage[]> {
+		this.expected = expected;
+		if (expected === 0) this.settle();
+		await this.done;
+		return this.responses;
+	}
+}
+
+/** True for JSON-RPC requests (which expect a response), false for notifications and responses. */
+function isRequest(message: JSONRPCMessage): boolean {
+	return "method" in message && "id" in message && message.id !== undefined && message.id !== null;
+}
+
+function jsonRpcError(id: string | number | null, code: number, message: string): Response {
+	return new Response(
+		JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }),
+		{ status: 200, headers: { "content-type": "application/json" } },
+	);
+}
+
+async function handleMcp(request: Request): Promise<Response> {
+	if (request.method !== "POST") {
+		return new Response("Method not allowed", {
+			status: 405,
+			headers: { allow: "POST" },
+		});
+	}
+
+	let body: unknown;
+	try {
+		body = await request.json();
+	} catch {
+		return jsonRpcError(null, -32700, "Parse error");
+	}
+
+	const messages = (Array.isArray(body) ? body : [body]) as JSONRPCMessage[];
+	const requestCount = messages.filter(isRequest).length;
+
+	const server = createServer();
+	const transport = new StatelessTransport();
+	await server.connect(transport);
+	try {
+		for (const message of messages) {
+			transport.onmessage?.(message);
+		}
+		const responses = await transport.collect(requestCount);
+
+		// Notifications only (e.g. notifications/initialized): nothing to return.
+		if (responses.length === 0) {
+			return new Response(null, { status: 202 });
+		}
+
+		const payload = Array.isArray(body) ? responses : responses[0];
+		return new Response(JSON.stringify(payload), {
+			headers: { "content-type": "application/json" },
+		});
+	} finally {
+		await server.close();
+	}
 }
 
 export default {
-	fetch(request: Request, env: Env, ctx: ExecutionContext) {
+	fetch(request: Request): Promise<Response> | Response {
 		const url = new URL(request.url);
 
-		if (url.pathname === "/sse" || url.pathname === "/sse/message") {
-			return MyMCP.serveSSE("/sse").fetch(request, env, ctx);
-		}
-
 		if (url.pathname === "/mcp") {
-			return MyMCP.serve("/mcp").fetch(request, env, ctx);
+			return handleMcp(request);
 		}
 
 		return new Response("Not found", { status: 404 });

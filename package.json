@@ -12,7 +12,7 @@
 		"type-check": "tsc --noEmit"
 	},
 	"dependencies": {
-		"agents": "^0.2.29",
+		"@modelcontextprotocol/sdk": "^1.24.3",
 		"yaml": "^2.8.2",
 		"zod": "^3.25.76"
 	},

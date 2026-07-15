@@ -26,16 +26,20 @@
 				"MyMCP"
 			],
 			"tag": "v1"
+		},
+		{
+			"deleted_classes": [
+				"MyMCP"
+			],
+			"tag": "v2"
+		},
+		{
+			"deleted_classes": [
+				"MyMCP"
+			],
+			"tag": "v3"
 		}
 	],
-	"durable_objects": {
-		"bindings": [
-			{
-				"class_name": "MyMCP",
-				"name": "MCP_OBJECT"
-			}
-		]
-	},
 	"observability": {
 		"enabled": true
 	}

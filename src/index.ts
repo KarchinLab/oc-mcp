@@ -16,9 +16,31 @@ const ENSEMBL_REST = 'https://rest.ensembl.org';
  */
 const ENSEMBL_BUDGET_MS = 55_000;
 
+/**
+ * Ensembl intermittently fails a request with a 5xx and an HTML error page ("There was a technical
+ * error"), then serves the identical URL successfully moments later. These failures come back in
+ * well under a second, so retrying is cheap next to the budget above.
+ *
+ * Retries are driven by the remaining budget rather than a fixed attempt count: the 5xx bursts can
+ * run for tens of seconds, and a small fixed count burns through in a few seconds and gives up while
+ * most of the budget is still unspent. Keep trying until there is no longer time for an attempt to
+ * plausibly succeed. The attempt cap is only a backstop against hammering a sick server.
+ */
+const ENSEMBL_RETRY_BASE_MS = 400;
+const ENSEMBL_RETRY_MAX_BACKOFF_MS = 4_000;
+const ENSEMBL_MAX_ATTEMPTS = 12;
+
+/** Don't start another attempt unless this much budget remains; cold responses take 10-30s. */
+const ENSEMBL_MIN_ATTEMPT_MS = 8_000;
+
 /** Ensembl results here are immutable, so cache them for the life of the isolate. */
 const geneProteinCache = new Map<string, { proteinId: string; transcriptId: string }>();
 const recoderCache = new Map<string, string[]>();
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/** A response Ensembl will keep rejecting, such as an unknown gene symbol. Never worth retrying. */
+class EnsemblClientError extends Error {}
 
 const AA_ONE_TO_THREE: Record<string, string> = {
 	A: 'Ala', R: 'Arg', N: 'Asn', D: 'Asp', C: 'Cys',
@@ -64,24 +86,44 @@ async function ensemblFetch(path: string, params: Record<string, string>, deadli
 	for (const [key, value] of Object.entries(params)) {
 		url.searchParams.set(key, value);
 	}
-	const remaining = deadline - Date.now();
-	if (remaining <= 0) {
-		throw new Error(`Ran out of time before calling Ensembl REST (${path}).`);
-	}
-	let response: Response;
-	try {
-		response = await fetch(url.toString(), { signal: AbortSignal.timeout(remaining) });
-	} catch (error) {
-		if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-			throw new Error(`Ensembl REST did not respond within ${Math.round(remaining / 1000)}s (${path}).`);
+	let lastError: Error | undefined;
+	let attempts = 0;
+
+	for (let attempt = 1; attempt <= ENSEMBL_MAX_ATTEMPTS; attempt++) {
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) break;
+		attempts = attempt;
+
+		try {
+			const response = await fetch(url.toString(), { signal: AbortSignal.timeout(remaining) });
+			if (response.ok) return await response.json();
+
+			// 4xx means the request itself is wrong (unknown gene, malformed HGVS). Retrying cannot help.
+			if (response.status < 500) {
+				const body = (await response.text()).slice(0, 200);
+				throw new EnsemblClientError(`Ensembl REST returned ${response.status} for ${path}: ${body}`);
+			}
+			lastError = new Error(`Ensembl REST returned ${response.status} for ${path}`);
+		} catch (error) {
+			if (error instanceof EnsemblClientError) throw error;
+			if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+				// The abort signal spans the whole remaining budget, so a timeout leaves nothing to retry with.
+				throw new Error(`Ensembl REST did not respond within ${Math.round(remaining / 1000)}s (${path}).`);
+			}
+			lastError = error instanceof Error ? error : new Error(String(error));
 		}
-		throw error;
+
+		const backoff =
+			Math.min(ENSEMBL_RETRY_BASE_MS * 2 ** (attempt - 1), ENSEMBL_RETRY_MAX_BACKOFF_MS) +
+			Math.floor(Math.random() * 200);
+		// Stop once a further attempt could not finish inside the budget anyway.
+		if (deadline - Date.now() <= backoff + ENSEMBL_MIN_ATTEMPT_MS) break;
+		await sleep(backoff);
 	}
-	if (!response.ok) {
-		const body = (await response.text()).slice(0, 200);
-		throw new Error(`Ensembl REST returned ${response.status} for ${path}: ${body}`);
-	}
-	return response.json();
+
+	throw new Error(
+		`Ensembl REST failed after ${attempts} attempt(s) (${path}): ${lastError?.message ?? 'out of time'}`
+	);
 }
 
 /**
